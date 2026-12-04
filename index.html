@@ -30,19 +30,21 @@
   #i{flex:1;resize:none;max-height:140px;background:#14141a;color:var(--txt);
     border:1px solid #33333d;border-radius:20px;padding:11px 14px;font:inherit}
   #i:focus{outline:none;border-color:var(--me)}
-  #attach{background:#14141a;color:var(--txt);border:1px solid #33333d;
+  #attach,#mic{background:#14141a;color:var(--txt);border:1px solid #33333d;
     border-radius:20px;padding:0 14px;font-size:18px;height:46px}
   #attach.on{border-color:var(--me)}
+  #mic.on{border-color:#e5484d;background:#3a1d1d}
   #send{background:var(--me);color:#fff;border:none;border-radius:20px;
     padding:0 18px;height:46px;font:inherit;font-weight:600}
   #send:disabled{opacity:.45}
 </style>
 
-<header><b>My Chat</b><button onclick="clearAll()">Clear</button></header>
+<header><b>My Chat</b><button id="spk" onclick="toggleSpeak()"></button><button onclick="clearAll()">Clear</button></header>
 <div id="log"></div>
 <div id="bar">
   <input type="file" id="f" accept="image/*" hidden>
   <button id="attach" onclick="f.click()" title="Attach image">📎</button>
+  <button id="mic" onclick="toggleMic()" title="Speak">🎤</button>
   <textarea id="i" rows="1" placeholder="Message..."></textarea>
   <button id="send" onclick="send()">Send</button>
 </div>
@@ -199,6 +201,7 @@ async function send(){
     if(!out) throw new Error("Empty reply.");
     msgs.push({ role: "assistant", content: out });
     save();
+    speak(out);
   }catch(err){
     bubble.remove();
     const e = document.createElement("div");
@@ -220,6 +223,50 @@ i.addEventListener("keydown", e => {
   if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); send(); }
 });
 
+// ---- Voice input (speech to text) -----------------------------------------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const mic = document.getElementById("mic");
+let rec = null, listening = false;
+function toggleMic(){
+  if(!SR){ alert("Voice input isn't supported in this browser."); return; }
+  if(listening){ rec.stop(); return; }
+  rec = new SR();
+  rec.lang = "en-US";          // e.g. "de-DE" for German
+  rec.interimResults = true;
+  const base = i.value ? i.value + " " : "";
+  rec.onstart = () => { listening = true; mic.classList.add("on"); };
+  rec.onend = () => { listening = false; mic.classList.remove("on"); };
+  rec.onresult = e => {
+    let t = "";
+    for(const r of e.results) t += r[0].transcript;
+    i.value = base + t;
+    i.dispatchEvent(new Event("input"));
+  };
+  rec.onerror = e => {
+    listening = false; mic.classList.remove("on");
+    if(e.error === "not-allowed") alert("Allow microphone access for this site.");
+  };
+  rec.start();
+}
+
+// ---- Spoken replies (text to speech) --------------------------------------
+let speakOn = localStorage.getItem("speak") === "1";
+const spk = document.getElementById("spk");
+function paintSpk(){ spk.textContent = speakOn ? "🔊 Voice on" : "🔇 Voice off"; }
+function toggleSpeak(){
+  speakOn = !speakOn;
+  localStorage.setItem("speak", speakOn ? "1" : "0");
+  if(!speakOn) speechSynthesis.cancel();
+  paintSpk();
+}
+function speak(t){
+  if(!speakOn || !window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(t);
+  u.lang = "en-US";            // match your reply language
+  speechSynthesis.speak(u);
+}
+paintSpk();
+
 draw();
 </script>
-</parameter>
