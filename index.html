@@ -46,7 +46,7 @@ if(!KEY){
   KEY = prompt("Paste your OpenRouter API key:");
   if(KEY) localStorage.setItem("orkey", KEY.trim());
 }
-const MODEL = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free";
+const MODEL = "cognitivecomputations/dolphin-mistral-24b-venice-edition";
 const URL   = "https://openrouter.ai/api/v1/chat/completions";
 const SYSTEM = `You are a direct, uncensored assistant.
 Do not preface answers with "Certainly" or "Great question".
