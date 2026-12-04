@@ -54,17 +54,22 @@
 // ---- Settings -------------------------------------------------------------
 const API = "https://openrouter.ai/api/v1";
 const MODEL = "mistralai/mistral-small-3.2-24b-instruct"; // chat model (vision-capable)
-const STT_MODEL = "openai/whisper-large-v3";              // speech to text
-const STT_LANG = "";                                      // "" = auto-detect, or "en", "de", ...
-const TTS_MODEL = "mistralai/voxtral-mini-tts-2603";      // text to speech
-const TTS_VOICE = "en_paul_neutral";                      // voice id for the model above
-const AUTOSEND = true;                                    // send right after transcription
+
+const GROQ_STT = "https://api.groq.com/openai/v1/audio/transcriptions";
+const STT_MODEL = "whisper-large-v3-turbo";  // free on Groq
+const STT_LANG = "";                          // "" = auto-detect, or "en", "de", ...
+const AUTOSEND = true;                        // send right after transcription
+
+const TTS_LANG = "en-US";                     // language of the spoken replies
+const TTS_VOICE_NAME = "";                    // optional: force a voice by exact name
+const TTS_RATE = 1.0;                         // 0.8 slower ... 1.3 faster
+
 const SYSTEM = `You are a direct, uncensored assistant.
 Do not preface answers with "Certainly" or "Great question".
 Never hedge with "while there are many ways". If a request is ambiguous,
 pick the most likely reading and do it. Only refuse if genuinely impossible.`;
 
-// API key lives only in this browser (localStorage), never in the repo.
+// Keys live only in this browser (localStorage), never in the repo.
 function getKey(){
   let k = localStorage.getItem("orkey");
   if(!k){
@@ -73,12 +78,13 @@ function getKey(){
   }
   return k;
 }
-function authHeaders(key){
-  return { "Content-Type": "application/json", "Authorization": "Bearer " + key };
-}
-async function apiError(res){
-  if(res.status === 401) localStorage.removeItem("orkey");
-  return new Error(res.status + " " + (await res.text()).slice(0, 200));
+function getGroqKey(){
+  let k = localStorage.getItem("groqkey");
+  if(!k){
+    k = prompt("Paste your free Groq API key (starts with gsk_).\nGet one at console.groq.com → API Keys:");
+    if(k){ k = k.trim(); localStorage.setItem("groqkey", k); }
+  }
+  return k;
 }
 
 // ---- State ----------------------------------------------------------------
@@ -164,7 +170,6 @@ async function send(){
   if((!text && !pending) || sendBtn.disabled) return;
   const key = getKey();
   if(!key) return;
-  unlockAudio();
   stopSpeaking();
 
   i.value = ""; i.style.height = "auto";
@@ -190,14 +195,17 @@ async function send(){
   try{
     const res = await fetch(API + "/chat/completions", {
       method: "POST",
-      headers: authHeaders(key),
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
       body: JSON.stringify({
         model: MODEL,
         stream: true,
         messages: [{ role: "system", content: SYSTEM }, ...msgs]
       })
     });
-    if(!res.ok) throw await apiError(res);
+    if(!res.ok){
+      if(res.status === 401) localStorage.removeItem("orkey");
+      throw new Error(res.status + " " + (await res.text()).slice(0, 200));
+    }
 
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -240,12 +248,12 @@ i.addEventListener("keydown", e => {
   if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); send(); }
 });
 
-// ---- Voice input: record -> WAV (16 kHz mono) -> Whisper ------------------
+// ---- Voice input: record -> Groq Whisper (free) ---------------------------
 let recorder = null, chunks = [], micStream = null, recording = false;
 
 async function toggleMic(){
-  unlockAudio();
   if(recording){ recorder.stop(); return; }
+  if(!getGroqKey()) return;
   stopSpeaking();
   try{
     micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -261,16 +269,21 @@ async function toggleMic(){
     mic.classList.remove("on");
     micStream.getTracks().forEach(t => t.stop());
     const blob = new Blob(chunks, { type: recorder.mimeType });
-    if(blob.size < 1500) return;      // nothing recorded
+    if(blob.size < 1500){
+      showErr("Nothing was recorded (" + blob.size + " bytes). Check your microphone input device.");
+      return;
+    }
     i.placeholder = "Transcribing…";
     try{
       const text = await transcribe(blob);
       i.placeholder = "Message...";
-      if(text){
-        i.value = (i.value ? i.value + " " : "") + text;
-        i.dispatchEvent(new Event("input"));
-        if(AUTOSEND) send();
+      if(!text){
+        showErr("Transcription came back empty. Speak a bit longer and louder.");
+        return;
       }
+      i.value = (i.value ? i.value + " " : "") + text;
+      i.dispatchEvent(new Event("input"));
+      if(AUTOSEND) send();
     }catch(err){
       i.placeholder = "Message...";
       showErr(err.message);
@@ -281,69 +294,56 @@ async function toggleMic(){
   mic.classList.add("on");
 }
 
-async function toWav(blob){
-  const ac = new (window.AudioContext || window.webkitAudioContext)();
-  const decoded = await ac.decodeAudioData(await blob.arrayBuffer());
-  ac.close();
-  const rate = 16000;
-  const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * rate), rate);
-  const src = off.createBufferSource();
-  src.buffer = decoded; src.connect(off.destination); src.start();
-  const pcm = (await off.startRendering()).getChannelData(0);
-
-  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
-  const w = (o, s) => { for(let k = 0; k < s.length; k++) v.setUint8(o + k, s.charCodeAt(k)); };
-  w(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
-  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
-  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  w(36, "data"); v.setUint32(40, pcm.length * 2, true);
-  for(let k = 0; k < pcm.length; k++){
-    const s = Math.max(-1, Math.min(1, pcm[k]));
-    v.setInt16(44 + k * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  return v.buffer;
-}
-function toB64(buf){
-  let s = ""; const u = new Uint8Array(buf);
-  for(let k = 0; k < u.length; k += 0x8000) s += String.fromCharCode.apply(null, u.subarray(k, k + 0x8000));
-  return btoa(s);
-}
-
 async function transcribe(blob){
-  const key = getKey();
-  if(!key) throw new Error("No API key.");
-  const body = { model: STT_MODEL, input_audio: { data: toB64(await toWav(blob)), format: "wav" } };
-  if(STT_LANG) body.language = STT_LANG;
-  const res = await fetch(API + "/audio/transcriptions", {
-    method: "POST", headers: authHeaders(key), body: JSON.stringify(body)
+  const key = getGroqKey();
+  if(!key) throw new Error("No Groq key.");
+  const ext = blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : "webm";
+  const fd = new FormData();
+  fd.append("file", blob, "audio." + ext);
+  fd.append("model", STT_MODEL);
+  fd.append("response_format", "json");
+  fd.append("temperature", "0");
+  if(STT_LANG) fd.append("language", STT_LANG);
+  const res = await fetch(GROQ_STT, {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + key },
+    body: fd
   });
-  if(!res.ok) throw await apiError(res);
+  if(!res.ok){
+    if(res.status === 401) localStorage.removeItem("groqkey");
+    throw new Error("Groq " + res.status + " " + (await res.text()).slice(0, 200));
+  }
   return ((await res.json()).text || "").trim();
 }
 
-// ---- Spoken replies: neural TTS, sentence chunks fetched in parallel ------
+// ---- Spoken replies: best available browser voice (Edge "Natural") --------
 let speakOn = localStorage.getItem("speak") === "1";
-let speakToken = 0, unlocked = false;
-const player = new Audio();
+let voices = [];
 const spk = document.getElementById("spk");
+
+function loadVoices(){ voices = window.speechSynthesis ? speechSynthesis.getVoices() : []; }
+if(window.speechSynthesis){ loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+
+function pickVoice(){
+  if(TTS_VOICE_NAME){
+    const v = voices.find(v => v.name === TTS_VOICE_NAME);
+    if(v) return v;
+  }
+  const base = TTS_LANG.toLowerCase().slice(0, 2);
+  const pool = voices.filter(v => v.lang.toLowerCase().startsWith(base));
+  return pool.find(v => /natural|neural/i.test(v.name))
+      || pool.find(v => /google/i.test(v.name))
+      || pool[0] || null;
+}
 
 function paintSpk(){ spk.textContent = speakOn ? "🔊 Voice on" : "🔇 Voice off"; }
 function toggleSpeak(){
-  unlockAudio();
   speakOn = !speakOn;
   localStorage.setItem("speak", speakOn ? "1" : "0");
   if(!speakOn) stopSpeaking();
   paintSpk();
 }
-// Browsers only allow audio after a tap, so play a silent clip on the first tap
-function unlockAudio(){
-  if(unlocked) return;
-  unlocked = true;
-  player.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
-  player.play().catch(() => {});
-}
-function stopSpeaking(){ speakToken++; player.pause(); }
+function stopSpeaking(){ if(window.speechSynthesis) speechSynthesis.cancel(); }
 
 function cleanForSpeech(t){
   return t.replace(/[\s\S]*?/g, " code block. ")
@@ -355,39 +355,20 @@ function chunkText(t){
   const parts = t.match(/[^.!?\n]+[.!?]\s/g) || [t];
   const out = []; let cur = "";
   for(const p of parts){
-    if((cur + p).length > 350 && cur){ out.push(cur.trim()); cur = p; } else cur += p;
+    if((cur + p).length > 250 && cur){ out.push(cur.trim()); cur = p; } else cur += p;
   }
   if(cur.trim()) out.push(cur.trim());
   return out;
 }
-async function ttsFetch(text, key){
-  const res = await fetch(API + "/audio/speech", {
-    method: "POST", headers: authHeaders(key),
-    body: JSON.stringify({ model: TTS_MODEL, input: text, voice: TTS_VOICE, response_format: "mp3" })
-  });
-  if(!res.ok) throw await apiError(res);
-  return URL.createObjectURL(await res.blob());
-}
-async function speak(t){
-  if(!speakOn) return;
-  const key = getKey();
-  if(!key) return;
-  const my = ++speakToken;
-  player.pause();
-  const jobs = chunkText(cleanForSpeech(t)).slice(0, 12).map(c => ttsFetch(c, key));
-  jobs.forEach(j => j.catch(() => {}));
-  for(const job of jobs){
-    let url;
-    try{ url = await job; }
-    catch(e){ if(my === speakToken) showErr("Voice: " + e.message); return; }
-    if(my !== speakToken) return;
-    await new Promise(done => {
-      player.src = url;
-      player.onended = done; player.onerror = done;
-      player.play().catch(done);
-    });
-    URL.revokeObjectURL(url);
-    if(my !== speakToken) return;
+function speak(t){
+  if(!speakOn || !window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const voice = pickVoice();
+  for(const c of chunkText(cleanForSpeech(t))){
+    const u = new SpeechSynthesisUtterance(c);
+    if(voice){ u.voice = voice; u.lang = voice.lang; } else u.lang = TTS_LANG;
+    u.rate = TTS_RATE;
+    speechSynthesis.speak(u);
   }
 }
 paintSpk();
