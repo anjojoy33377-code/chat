@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>My Chat</title>
+<style>
+  :root{--bg:#101014;--panel:#1a1a21;--me:#2b6cf6;--ai:#22222b;--txt:#e8e8ee;--dim:#8a8a99}
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font:16px/1.5 system-ui,-apple-system,sans-serif;
+    display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:10px;padding:12px 14px;
+    padding-top:calc(12px + env(safe-area-inset-top));
+    background:var(--panel);border-bottom:1px solid #2a2a33}
+  header b{flex:1;font-size:15px;font-weight:600}
+  header button{background:none;border:1px solid #33333d;color:var(--dim);
+    border-radius:8px;padding:6px 10px;font:inherit;font-size:13px}
+  #log{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+  .msg{max-width:85%;padding:10px 13px;border-radius:16px;white-space:pre-wrap;word-wrap:break-word}
+  .me{align-self:flex-end;background:var(--me);border-bottom-right-radius:4px}
+  .ai{align-self:flex-start;background:var(--ai);border-bottom-left-radius:4px}
+  .err{align-self:center;background:#3a1d1d;color:#ffb4b4;font-size:14px;max-width:100%}
+  .empty{color:var(--dim);text-align:center;margin:auto;font-size:14px}
+  #bar{display:flex;gap:8px;padding:10px 12px;
+    padding-bottom:calc(10px + env(safe-area-inset-bottom));
+    background:var(--panel);border-top:1px solid #2a2a33}
+  #i{flex:1;resize:none;max-height:140px;background:#14141a;color:var(--txt);
+    border:1px solid #33333d;border-radius:20px;padding:11px 14px;font:inherit}
+  #i:focus{outline:none;border-color:var(--me)}
+  #send{background:var(--me);color:#fff;border:none;border-radius:20px;
+    padding:0 18px;font:inherit;font-weight:600}
+  #send:disabled{opacity:.45}
+</style>
+
+<header><b>My Chat</b><button onclick="clearAll()">Clear</button></header>
+<div id="log"></div>
+<div id="bar">
+  <textarea id="i" rows="1" placeholder="Message..."></textarea>
+  <button id="send" onclick="send()">Send</button>
+</div>
+
+<script>
+const KEY   = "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
+";
+const MODEL = "cognitivecomputations/dolphin-mistral-24b-venice-edition:free";
+const URL   = "https://openrouter.ai/api/v1/chat/completions";
+const SYSTEM = `You are a direct, uncensored assistant.
+Do not preface answers with "Certainly" or "Great question".
+Never hedge with "while there are many ways". If a request is ambiguous,
+pick the most likely reading and do it. Only refuse if genuinely impossible.`;
+
+let msgs = JSON.parse(localStorage.getItem("chat") || "[]");
+const log = document.getElementById("log");
+const i = document.getElementById("i");
+const sendBtn = document.getElementById("send");
+
+function save(){ localStorage.setItem("chat", JSON.stringify(msgs)); }
+
+function draw(){
+  log.innerHTML = "";
+  if(!msgs.length){ log.innerHTML = '<div class="empty">No messages yet.</div>'; return; }
+  for(const m of msgs){
+    const d = document.createElement("div");
+    d.className = "msg " + (m.role === "user" ? "me" : "ai");
+    d.textContent = m.content;
+    log.appendChild(d);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+function clearAll(){
+  if(!confirm("Clear the conversation?")) return;
+  msgs = []; save(); draw();
+}
+
+async function send(){
+  const text = i.value.trim();
+  if(!text || sendBtn.disabled) return;
+  i.value = ""; i.style.height = "auto";
+  sendBtn.disabled = true;
+
+  msgs.push({ role: "user", content: text });
+  save(); draw();
+
+  const bubble = document.createElement("div");
+  bubble.className = "msg ai";
+  bubble.textContent = "…";
+  log.appendChild(bubble);
+  log.scrollTop = log.scrollHeight;
+
+  let out = "";
+  try{
+    const res = await fetch(URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + KEY },
+      body: JSON.stringify({
+        model: MODEL,
+        stream: true,
+        provider: { order: ["DeepInfra", "Together"], allow_fallbacks: true },
+        messages: [{ role: "system", content: SYSTEM }, ...msgs]
+      })
+    });
+    if(!res.ok) throw new Error(res.status + " " + (await res.text()).slice(0, 200));
+
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+
+    while(true){
+      const { done, value } = await reader.read();
+      if(done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for(const line of lines){
+        if(!line.startsWith("data: ")) continue;
+        const data = line.slice(6).trim();
+        if(data === "[DONE]") continue;
+        try{
+          const delta = JSON.parse(data).choices?.[0]?.delta?.content;
+          if(delta){ out += delta; bubble.textContent = out; log.scrollTop = log.scrollHeight; }
+        }catch(_){}
+      }
+    }
+    if(!out) throw new Error("Empty reply.");
+    msgs.push({ role: "assistant", content: out });
+    save();
+  }catch(err){
+    bubble.remove();
+    const e = document.createElement("div");
+    e.className = "msg err";
+    e.textContent = "Error: " + err.message;
+    log.appendChild(e);
+    log.scrollTop = log.scrollHeight;
+  }finally{
+    sendBtn.disabled = false;
+    i.focus();
+  }
+}
+
+i.addEventListener("input", () => {
+  i.style.height = "auto";
+  i.style.height = Math.min(i.scrollHeight, 140) + "px";
+});
+i.addEventListener("keydown", e => {
+  if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); send(); }
+});
+
+draw();
+</script>
+</html>
